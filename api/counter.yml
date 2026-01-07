@@ -1,7 +1,16 @@
 swagger: '2.0'
 info:
   title: Counter API
+  description: Track completed laps/cycles for swimmers during the event
   version: '1.0'
+host: localhost:5000
+basePath: /
+schemes:
+  - http
+consumes:
+  - application/json
+produces:
+  - application/json
 paths:
   /counter/:
     post:
@@ -67,7 +76,3 @@ paths:
               reason:
                 type: string
                 example: "database error"
-
-tags:
-  - name: Counter
-    description: Track completed laps
