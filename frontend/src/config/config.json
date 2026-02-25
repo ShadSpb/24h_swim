@@ -10,7 +10,7 @@
     "from": "welcome@24swim.de"
   },
   "storage": {
-    "type": "local",
+    "type": "remote",
     "baseUrl": "https://api.24swim.de",
     "endpoints": {
       "competitions": "/competitions",
