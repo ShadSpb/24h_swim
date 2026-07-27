@@ -2,13 +2,6 @@
   "site": {
     "domain": "https://24swim.de"
   },
-  "smtp": {
-    "host": "smtp.24swim.de",
-    "port": 587,
-    "user": "24swimde",
-    "password": "***REMOVED***",
-    "from": "welcome@24swim.de"
-  },
   "storage": {
     "type": "remote",
     "baseUrl": "https://api.24swim.de",
@@ -31,8 +24,5 @@
     "passwordReset": true,
     "competitionResult": true,
     "faqFeedback": true
-  },
-  "admin": {
-    "passwordHash": "***REMOVED***"
   }
 }
