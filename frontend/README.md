@@ -1,73 +1,37 @@
-# Welcome to your Lovable project
+# Frontend
 
-## Project info
+The website of [24h swim](../README.md): React, TypeScript, Vite, Tailwind CSS
+and shadcn/ui.
 
-**URL**: https://lovable.dev/projects/REPLACE_WITH_PROJECT_ID
+## Commands
 
-## How can I edit this code?
+| Command | Purpose |
+|---|---|
+| `npm ci` | Install the exact versions from `package-lock.json` |
+| `npm run dev` | Development server on `http://localhost:8080` |
+| `npm test` | Unit tests |
+| `npm run lint` | ESLint |
+| `npm run build` | Production build in `dist/` |
 
-There are several ways of editing your application.
+How to run it together with a local API is described in the
+[main README](../README.md#run-it-on-your-computer).
 
-**Use Lovable**
+## Where things are
 
-Simply visit the [Lovable Project](https://lovable.dev/projects/REPLACE_WITH_PROJECT_ID) and start prompting.
+| Path | Content |
+|---|---|
+| `src/pages/` | One file per page |
+| `src/components/` | Shared components; `ui/` holds the shadcn/ui ones |
+| `src/i18n/translations.ts` | All texts, German and English. Add every text to both |
+| `src/lib/api/` | Access to the backend |
+| `src/contexts/` | Login state and language |
+| `src/config/config.json` | API address and site settings |
+| `public/` | Files served unchanged |
 
-Changes made via Lovable will be committed automatically to this repo.
+`config.json` is compiled into the website, so every visitor can read it. Never
+put passwords or keys there.
 
-**Use your preferred IDE**
+## Deployment
 
-If you want to work locally using your own IDE, you can clone this repo and push changes. Pushed changes will also be reflected in Lovable.
-
-The only requirement is having Node.js & npm installed - [install with nvm](https://github.com/nvm-sh/nvm#installing-and-updating)
-
-Follow these steps:
-
-```sh
-# Step 1: Clone the repository using the project's Git URL.
-git clone <YOUR_GIT_URL>
-
-# Step 2: Navigate to the project directory.
-cd <YOUR_PROJECT_NAME>
-
-# Step 3: Install the necessary dependencies.
-npm i
-
-# Step 4: Start the development server with auto-reloading and an instant preview.
-npm run dev
-```
-
-**Edit a file directly in GitHub**
-
-- Navigate to the desired file(s).
-- Click the "Edit" button (pencil icon) at the top right of the file view.
-- Make your changes and commit the changes.
-
-**Use GitHub Codespaces**
-
-- Navigate to the main page of your repository.
-- Click on the "Code" button (green button) near the top right.
-- Select the "Codespaces" tab.
-- Click on "New codespace" to launch a new Codespace environment.
-- Edit files directly within the Codespace and commit and push your changes once you're done.
-
-## What technologies are used for this project?
-
-This project is built with:
-
-- Vite
-- TypeScript
-- React
-- shadcn-ui
-- Tailwind CSS
-
-## How can I deploy this project?
-
-Simply open [Lovable](https://lovable.dev/projects/REPLACE_WITH_PROJECT_ID) and click on Share -> Publish.
-
-## Can I connect a custom domain to my Lovable project?
-
-Yes, you can!
-
-To connect a domain, navigate to Project > Settings > Domains and click Connect Domain.
-
-Read more here: [Setting up a custom domain](https://docs.lovable.dev/features/custom-domain#custom-domain)
+See [DEPLOY.md](../DEPLOY.md). The `Dockerfile` builds the site and serves it on
+port 8080.
