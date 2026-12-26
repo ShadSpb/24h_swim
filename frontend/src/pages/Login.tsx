@@ -15,6 +15,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { Waves, Loader2, CheckCircle, Mail } from 'lucide-react';
 import { authApi } from '@/lib/api';
+import { RemoteApiError } from '@/lib/api/remoteApi';
 
 const loginSchema = z.object({
   email: z.string().trim().min(1, 'Email is required').max(255),
@@ -72,9 +73,10 @@ export default function Login() {
       }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+      const tooMany = error instanceof RemoteApiError && error.status === 429;
       toast({
         title: t.common.error,
-        description: errorMessage,
+        description: tooMany ? t.auth.tooManyAttempts : errorMessage,
         variant: 'destructive',
       });
     } finally {

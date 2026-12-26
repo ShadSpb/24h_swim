@@ -83,7 +83,7 @@ export default function Monitor() {
   // Auto-refresh state
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [refreshInterval, setRefreshInterval] = useState(60000); // 1 minute (default)
-  const intervalRef = useRef<NodeJS.Timeout | null>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   
   // Sorting state
   const [teamSortKey, setTeamSortKey] = useState<TeamSortKey>('rank');

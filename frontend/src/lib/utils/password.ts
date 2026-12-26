@@ -10,16 +10,23 @@ const nouns = [
   'Beach', 'Shell', 'Coral', 'Pearl', 'Whale', 'Seal', 'Otter', 'Fish',
 ];
 
+/** Unbiased random integer in [0, max) from the browser's CSPRNG (never Math.random). */
+function randomInt(max: number): number {
+  const limit = Math.floor(0x100000000 / max) * max;
+  const buffer = new Uint32Array(1);
+  do {
+    crypto.getRandomValues(buffer);
+  } while (buffer[0] >= limit);
+  return buffer[0] % max;
+}
+
 /**
  * Generate a human-friendly password
- * Format: AdjectiveNoun## (e.g., SwiftDolphin42)
+ * Format: AdjectiveNoun-AdjectiveNoun-#### (e.g., SwiftDolphin-CalmOtter-4821)
  */
 export function generateHumanPassword(): string {
-  const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
-  const noun = nouns[Math.floor(Math.random() * nouns.length)];
-  const numbers = Math.floor(Math.random() * 99) + 1;
-  
-  return `${adj}${noun}${numbers.toString().padStart(2, '0')}`;
+  const pair = () => adjectives[randomInt(adjectives.length)] + nouns[randomInt(nouns.length)];
+  return `${pair()}-${pair()}-${randomInt(9000) + 1000}`;
 }
 
 /**
@@ -27,7 +34,7 @@ export function generateHumanPassword(): string {
  * Format: ref_##### (e.g., ref_42789)
  */
 export function generateRefereeId(): string {
-  const id = Math.floor(Math.random() * 100000);
+  const id = randomInt(100000);
   return `ref_${id.toString().padStart(5, '0')}`;
 }
 

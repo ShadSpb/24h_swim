@@ -14,6 +14,7 @@ from database import get_db
 from utils import (
     new_uuid, ok, created, success, error, not_found,
     serialize_swimmer, is_under_12_from_dob,
+    json_body, str_field, bool_field,
 )
 import authz
 
@@ -56,10 +57,13 @@ def list_swimmers():
 
     # Swimmer rows contain personal data (DOB, parent contact) and must never
     # be dumped wholesale. Always require a competition scope. Personal fields
-    # are returned ONLY to the owning organizer; the public live monitor and
-    # referees get names + team only (no DOB / parent contact).
+    # are returned ONLY to the owning organizer; referees get names + team only
+    # (no DOB / parent contact). The public live monitor doesn't use this.
     if not competition_id:
         return error("competitionId is required")
+    guard = authz.require_member(competition_id)
+    if guard:
+        return guard
     include_pii = authz.is_owner(competition_id)
 
     query  = "SELECT * FROM swimmers WHERE competition_id = ?"
@@ -75,14 +79,18 @@ def list_swimmers():
 
 @swimmers_bp.route("/swimmers", methods=["POST"])
 def create_swimmer():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
 
     required = ["name", "teamId", "competitionId"]
     missing  = [f for f in required if not data.get(f)]
     if missing:
         return error(f"Missing required fields: {', '.join(missing)}")
 
-    guard = authz.require_owner(data["competitionId"])
+    competition_id = str_field(data, "competitionId", 64, required=True)
+    team_id        = str_field(data, "teamId", 64, required=True)
+    name           = str_field(data, "name", 200, required=True)
+
+    guard = authz.require_owner(competition_id)
     if guard:
         return guard
 
@@ -91,8 +99,9 @@ def create_swimmer():
     except ValueError as exc:
         return error(str(exc))
 
-    parent_name    = (data.get("parentName")    or "").strip() or None
-    parent_contact = (data.get("parentContact") or "").strip() or None
+    parent_name    = str_field(data, "parentName", 200) or None
+    parent_contact = str_field(data, "parentContact", 300) or None
+    parent_present = bool_field(data, "parentPresent", False)
 
     # RULES: under-12 swimmers must have both parentName and parentContact
     if is_under_12_from_dob(dob):
@@ -102,10 +111,10 @@ def create_swimmer():
             return error("parentContact is required for swimmers under 12")
 
     with get_db() as db:
-        team = db.execute("SELECT id, competition_id FROM teams WHERE id=?", (data["teamId"],)).fetchone()
+        team = db.execute("SELECT id, competition_id FROM teams WHERE id=?", (team_id,)).fetchone()
     if not team:
         return error("Team not found", 404)
-    if dict(team)["competition_id"] != data["competitionId"]:
+    if dict(team)["competition_id"] != competition_id:
         return error("Team does not belong to this competition")
 
     sid = new_uuid()
@@ -114,14 +123,13 @@ def create_swimmer():
             """INSERT INTO swimmers
                (id, name, team_id, competition_id, date_of_birth, parent_name, parent_contact, parent_present)
                VALUES (?,?,?,?,?,?,?,?)""",
-            (sid, data["name"], data["teamId"], data["competitionId"],
-             dob, parent_name, parent_contact,
-             int(bool(data.get("parentPresent", False)))),
+            (sid, name, team_id, competition_id,
+             dob, parent_name, parent_contact, int(parent_present)),
         )
         db.commit()
         row = db.execute("SELECT * FROM swimmers WHERE id=?", (sid,)).fetchone()
 
-    logger.info("Swimmer created: %s", data["name"])
+    logger.info("Swimmer created: %s", sid)
     return created(serialize_swimmer(dict(row)))
 
 
@@ -136,7 +144,7 @@ def update_swimmer(sid):
     if guard:
         return guard
 
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     ex   = dict(existing)
 
     try:
@@ -147,8 +155,11 @@ def update_swimmer(sid):
     except ValueError as exc:
         return error(str(exc))
 
-    parent_name    = (data.get("parentName",    ex.get("parent_name"))    or "").strip() or None
-    parent_contact = (data.get("parentContact", ex.get("parent_contact")) or "").strip() or None
+    # An explicit null/'' clears the field; leaving it out keeps it.
+    name           = str_field(data, "name", 200, current=ex["name"], required=True)
+    parent_name    = str_field(data, "parentName", 200) or None if "parentName" in data else ex.get("parent_name")
+    parent_contact = str_field(data, "parentContact", 300) or None if "parentContact" in data else ex.get("parent_contact")
+    parent_present = bool_field(data, "parentPresent", bool(ex.get("parent_present", 0)))
 
     if is_under_12_from_dob(dob):
         if not parent_name:
@@ -159,8 +170,7 @@ def update_swimmer(sid):
     with get_db() as db:
         db.execute(
             "UPDATE swimmers SET name=?, date_of_birth=?, parent_name=?, parent_contact=?, parent_present=? WHERE id=?",
-            (data.get("name", ex["name"]), dob, parent_name, parent_contact,
-             int(bool(data.get("parentPresent", bool(ex.get("parent_present", 0))))), sid),
+            (name, dob, parent_name, parent_contact, int(parent_present), sid),
         )
         row = db.execute("SELECT * FROM swimmers WHERE id=?", (sid,)).fetchone()
 
@@ -188,6 +198,8 @@ def delete_swimmer(sid):
         # swimmer's laps are kept (with their team_id) and the team total is
         # preserved; only this swimmer's individual attribution is cleared.
         db.execute("DELETE FROM swimmers WHERE id=?", (sid,))
+        # The stored results PDF still names them; the UI can rebuild it.
+        db.execute("UPDATE competitions SET results_pdf=NULL WHERE id=?", (existing["competition_id"],))
         db.commit()
 
     logger.info("Swimmer deleted: %s", sid)

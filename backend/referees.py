@@ -11,7 +11,7 @@ from flask import Blueprint, request
 from database import get_db
 from utils import (
     new_uuid, ok, created, success, error, not_found,
-    serialize_referee, generate_human_password, generate_referee_user_id, hash_password,
+    json_body, str_field, serialize_referee, generate_human_password, generate_referee_user_id, hash_password,
 )
 import authz
 
@@ -32,10 +32,9 @@ def list_referees():
         guard = authz.require_member(competition_id)
         if guard:
             return guard
-    if user_id_filter:
-        u = authz.current_user()
-        if u and u["role"] == "referee" and user_id_filter != u["email"]:
-            return error("Forbidden", 403)
+    u = authz.current_user()
+    if user_id_filter and u["role"] == "referee" and user_id_filter != u["email"]:
+        return error("Forbidden", 403)
 
     query  = "SELECT r.*, u.email as user_email FROM referees r JOIN users u ON r.user_id = u.id WHERE 1=1"
     params = []
@@ -46,6 +45,15 @@ def list_referees():
     if user_id_filter:
         query += " AND (r.unique_id = ? OR u.email = ?)"
         params += [user_id_filter, user_id_filter]
+
+    if not competition_id:
+        # A bare userId lookup must stay inside the caller's own data: a referee
+        # sees their assignments, an organizer only referees they manage.
+        if u["role"] == "referee":
+            query += " AND r.user_id = ?"
+        else:
+            query += " AND r.competition_id IN (SELECT id FROM competitions WHERE organizer_id = ?)"
+        params.append(u["id"])
 
     query += " ORDER BY r.created_at"
 
@@ -63,8 +71,8 @@ def create_referee():
     Referee login is stored as plain ID (no email domain suffix).
     The password is returned ONCE in the response.
     """
-    data           = request.get_json(silent=True) or {}
-    competition_id = data.get("competitionId")
+    data           = json_body()
+    competition_id = str_field(data, "competitionId", 64)
 
     if not competition_id:
         return error("competitionId is required")
@@ -152,8 +160,10 @@ def reset_referee_password(rid):
     new_pw_hash = hash_password(new_pw)
     with get_db() as db:
         db.execute("UPDATE users SET password=? WHERE id=?", (new_pw_hash, ref_dict["user_id"]))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (ref_dict["user_id"],))
         db.commit()
-
-    authz.delete_sessions_for_user(ref_dict["user_id"])
+        login = db.execute("SELECT email FROM users WHERE id=?", (ref_dict["user_id"],)).fetchone()
+    if login:
+        authz.forget_failed_logins(login["email"])
     logger.info("Password reset for referee %s", rid)
     return success({"newPassword": new_pw})

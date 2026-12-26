@@ -1,14 +1,4 @@
-User-agent: Googlebot
-Allow: /
-
-User-agent: Bingbot
-Allow: /
-
-User-agent: Twitterbot
-Allow: /
-
-User-agent: facebookexternalhit
-Allow: /
-
+# Live monitor pages show the names of swimmers, many of them children. They are
+# meant for people who were given the link, not for search results.
 User-agent: *
-Allow: /
+Disallow: /monitor

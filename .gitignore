@@ -326,6 +326,13 @@ docs/.vitepress/dist
 # https://github.com/github/gitignore/blob/master/Global/macOS.gitignore
 .DS_Store
 
-backend/swimtrack.db
-backend/swimtrack.db-shm
-backend/swimtrack.db-wal
+# Databases hold accounts and personal data: never commit one
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Secrets, including the temporary file the Deploy workflow writes
+.env.*
+!.env.example

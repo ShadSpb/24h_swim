@@ -409,6 +409,8 @@ export class RemoteAuthApi implements AuthApi {
       
       return result;
     } catch (error) {
+      // Not a wrong password: let the login page say so.
+      if (error instanceof RemoteApiError && error.status === 429) throw error;
       if (error instanceof RemoteApiError) {
         return { success: false, error: error.message };
       }
@@ -437,7 +439,12 @@ export class RemoteAuthApi implements AuthApi {
   }
 
   async logout(): Promise<void> {
-    // Clear session token on logout
+    // Revoke the token on the server too; otherwise a copied token would stay
+    // valid for days. Not awaited: logging out on this device must be instant
+    // and work offline. (makeRequest reads the token before it is cleared.)
+    if (getSessionToken()) {
+      makeRequest(this.config, '/auth/logout', 'POST').catch(() => {});
+    }
     clearSessionToken();
   }
 

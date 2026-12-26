@@ -16,7 +16,10 @@ Uses only the Python stdlib so no new pip dependencies are required.
 
 import logging
 import os
+import re
+import unicodedata
 from base64 import b64encode
+from html import escape as _esc
 from urllib import request as _urlrequest
 from urllib import parse as _urlparse
 from urllib import error as _urlerror
@@ -104,15 +107,38 @@ def send_email(
         return False, f"Unexpected error: {e.__class__.__name__}"
 
 
+# Punctuation that real names use. A dot only counts at the end of a word
+# ("Dr."): mail clients turn "a.b" into a link.
+_NAME_WORD_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*\.?")
+
+
+def _greeting_name(name: str | None) -> str:
+    """
+    Name to greet in outgoing mail, or '' when it doesn't look like a name.
+
+    Anybody can register somebody else's address with a "name" of their
+    choosing, so this text reaches strangers from our domain: it must not be
+    able to carry a link, markup or a message.
+    """
+    words = unicodedata.normalize("NFC", name or "").split()
+    looks_real = len(words) <= 4 and all(
+        _NAME_WORD_RE.fullmatch(w) and all(c.isalpha() or c in "'’-." for c in w) for w in words
+    )
+    name = " ".join(words)
+    return name if looks_real and len(name) <= 60 else ""
+
+
 def render_welcome_email(email: str, name: str | None = None, lang: str = "de") -> tuple[str, str, str]:
     """Return (subject, text, html) for the organizer welcome email."""
     app_url = _config()["app_url"]
-    greet_name = name or email.split("@")[0]
+    greet_name = _greeting_name(name)
+    comma_name = f" {greet_name}" if greet_name else ""
+    html_name = f" <strong>{_esc(greet_name)}</strong>" if greet_name else ""
 
     if lang.lower().startswith("en"):
         subject = "Welcome to 24swim.de — your organizer account is ready"
         text = (
-            f"Hello {greet_name},\n\n"
+            f"Hello{comma_name},\n\n"
             "Your 24swim.de organizer account is active. You can start\n"
             "setting up your 24-hour swim event right away.\n\n"
             "Suggested steps:\n"
@@ -143,7 +169,7 @@ def render_welcome_email(email: str, name: str | None = None, lang: str = "de") 
         html = f"""<!doctype html>
 <html><body style="font-family:Arial,sans-serif;color:#222;max-width:560px;margin:24px auto;line-height:1.5">
   <h2 style="color:#0ea5e9">Welcome to 24swim.de</h2>
-  <p>Hello <strong>{greet_name}</strong>,</p>
+  <p>Hello{html_name},</p>
   <p>Your organizer account is active. You can start setting up your 24-hour swim event right away.</p>
   <h3 style="margin-top:24px;color:#0f172a">Suggested next steps</h3>
   <ol>
@@ -173,7 +199,7 @@ def render_welcome_email(email: str, name: str | None = None, lang: str = "de") 
     # Default: German
     subject = "Willkommen bei 24swim.de — Ihr Organisator-Konto ist aktiv"
     text = (
-        f"Hallo {greet_name},\n\n"
+        f"Hallo{comma_name},\n\n"
         "Ihr Organisator-Konto auf 24swim.de ist aktiv. Sie können sofort\n"
         "mit der Einrichtung Ihrer 24-Stunden-Schwimmveranstaltung beginnen.\n\n"
         "Nächste Schritte:\n"
@@ -205,7 +231,7 @@ def render_welcome_email(email: str, name: str | None = None, lang: str = "de") 
     html = f"""<!doctype html>
 <html><body style="font-family:Arial,sans-serif;color:#222;max-width:560px;margin:24px auto;line-height:1.5">
   <h2 style="color:#0ea5e9">Willkommen bei 24swim.de</h2>
-  <p>Hallo <strong>{greet_name}</strong>,</p>
+  <p>Hallo{html_name},</p>
   <p>Ihr Organisator-Konto ist aktiv. Sie können sofort mit der Einrichtung Ihrer 24-Stunden-Schwimmveranstaltung beginnen.</p>
   <h3 style="margin-top:24px;color:#0f172a">Nächste Schritte</h3>
   <ol>
@@ -236,30 +262,32 @@ def render_welcome_email(email: str, name: str | None = None, lang: str = "de") 
 def render_password_reset(email: str, new_password: str, name: str | None = None) -> tuple[str, str, str]:
     """Return (subject, text, html) for the password-reset email."""
     app_url = _config()["app_url"]
-    greeting = f"Hello {name}," if name else "Hello,"
-    subject = "Your 24swim.de password has been reset"
+    greet_name = _greeting_name(name)
+    greeting = f"Hello {greet_name}," if greet_name else "Hello,"
+    subject = "Your temporary 24swim.de password"
     text = (
         f"{greeting}\n\n"
-        "Your 24swim.de password has been reset. Here is your new password:\n\n"
+        "A password reset was requested for your 24swim.de account. You can sign\n"
+        "in with this temporary password within the next hour:\n\n"
         f"    {new_password}\n\n"
         f"Log in here: {app_url}/login\n\n"
-        "You will be asked to change this password the first time you sign in.\n\n"
-        "If you did not request this reset, please contact the competition\n"
-        "organizer immediately.\n\n"
+        "You will be asked to choose a new password when you sign in with it.\n\n"
+        "If you did not request this, you can ignore this email: your current\n"
+        "password keeps working and nothing has changed.\n\n"
         "— 24swim.de"
     )
     html = f"""<!doctype html>
 <html><body style="font-family:Arial,sans-serif;color:#222;max-width:520px;margin:24px auto">
   <h2 style="color:#0ea5e9">24swim.de — Password Reset</h2>
-  <p>{greeting}</p>
-  <p>Your 24swim.de password has been reset. Use the password below to sign in:</p>
-  <p style="font-family:monospace;font-size:20px;background:#f4f6f8;padding:12px 16px;border-radius:6px;display:inline-block">{new_password}</p>
+  <p>{_esc(greeting)}</p>
+  <p>A password reset was requested for your 24swim.de account. You can sign in with this temporary password within the next hour:</p>
+  <p style="font-family:monospace;font-size:20px;background:#f4f6f8;padding:12px 16px;border-radius:6px;display:inline-block">{_esc(new_password)}</p>
   <p><a href="{app_url}/login" style="color:#0ea5e9">Sign in to 24swim.de →</a></p>
   <p style="background:#fff7e6;border-left:4px solid #f59e0b;padding:8px 12px;margin-top:16px">
-    For your security you will be required to choose a new password the first time you sign in.
+    You will be asked to choose a new password when you sign in with it.
   </p>
   <p style="color:#888;font-size:12px;margin-top:24px">
-    If you did not request this reset, please contact the competition organizer immediately.
+    If you did not request this, you can ignore this email: your current password keeps working and nothing has changed.
   </p>
 </body></html>"""
     return subject, text, html
@@ -276,7 +304,6 @@ def render_question_email(question: str, from_email: str | None = None) -> tuple
         f"{question}\n"
     )
     # Escape user-supplied content for the HTML part.
-    from html import escape as _esc
     html = f"""<!doctype html>
 <html><body style="font-family:Arial,sans-serif;color:#222;max-width:560px;margin:24px auto;line-height:1.5">
   <h2 style="color:#0ea5e9">24swim.de — New question</h2>

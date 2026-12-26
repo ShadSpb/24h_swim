@@ -3,12 +3,14 @@ utils.py - Shared utilities: response helpers, password generation, validation, 
 """
 
 import uuid
+import hmac
 import random
 import re
+import secrets
 import logging
 import hashlib
-from datetime import date
-from flask import jsonify
+from datetime import date, datetime, timezone
+from flask import jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 logger = logging.getLogger(__name__)
@@ -32,13 +34,21 @@ NOUNS = [
 
 
 def generate_human_password() -> str:
-    """Generate a human-friendly password like 'SwiftDolphin42'."""
-    return f"{random.choice(ADJECTIVES)}{random.choice(NOUNS)}{random.randint(10, 99)}"
+    """
+    Generate a human-friendly password like 'SwiftDolphin-BraveReef-4821'.
+
+    Uses the OS CSPRNG (`secrets`), never `random`: Mersenne Twister output is
+    predictable. Two word pairs plus four digits give ~7 billion combinations,
+    which together with the login throttle makes online guessing impractical.
+    """
+    def pair() -> str:
+        return secrets.choice(ADJECTIVES) + secrets.choice(NOUNS)
+    return f"{pair()}-{pair()}-{secrets.randbelow(9000) + 1000}"
 
 
 def generate_referee_user_id() -> str:
     """Generate a referee login ID like 'ref_73821'."""
-    return f"ref_{random.randint(10000, 99999)}"
+    return f"ref_{secrets.randbelow(90000) + 10000}"
 
 
 def new_uuid() -> str:
@@ -85,6 +95,10 @@ def short_uuid_slug(comp_id: str | None = None) -> str:
     return uuid.uuid4().hex[:8]
 
 
+# How long a surname slug stays reserved after its event ended or was deleted.
+SLUG_QUARANTINE_DAYS = 90
+
+
 def generate_competition_slug(db, comp_id: str | None = None) -> str:
     """
     Pick an unused famous-German surname for a new competition.
@@ -96,6 +110,11 @@ def generate_competition_slug(db, comp_id: str | None = None) -> str:
             "SELECT slug FROM competitions WHERE slug IS NOT NULL AND slug != ''"
         ).fetchall()
     }
+    db.execute(
+        "DELETE FROM released_slugs WHERE released_at < CAST(strftime('%s', 'now') AS INTEGER) - ?",
+        (SLUG_QUARANTINE_DAYS * 86400,),
+    )
+    used |= {row[0] for row in db.execute("SELECT slug FROM released_slugs").fetchall()}
     available = [s for s in FAMOUS_GERMAN_SURNAMES if s not in used]
     if available:
         return random.choice(available)
@@ -134,6 +153,13 @@ def verify_password(password: str, stored_password: str) -> tuple[bool, bool]:
     if not password or not stored_password:
         return False, False
 
+    # Legacy accounts were migrated by hashing their stored SHA-256 digest
+    # (see database._migrate_legacy_user_passwords). For those rows the digest
+    # itself would verify as if it were the password, so anyone holding an old
+    # DB dump could log in without cracking anything. Never accept a digest.
+    if SHA256_HEX_RE.fullmatch(password):
+        return False, False
+
     if is_secure_password_hash(stored_password):
         if check_password_hash(stored_password, password):
             return True, False
@@ -143,10 +169,12 @@ def verify_password(password: str, stored_password: str) -> tuple[bool, bool]:
             return True, True
         return False, False
 
-    if stored_password == password:
+    if hmac.compare_digest(stored_password.encode(), password.encode()):
         return True, True
 
-    if SHA256_HEX_RE.fullmatch(stored_password) and sha256_hex(password) == stored_password.lower():
+    if SHA256_HEX_RE.fullmatch(stored_password) and hmac.compare_digest(
+        sha256_hex(password), stored_password.lower()
+    ):
         return True, True
 
     return False, False
@@ -190,8 +218,156 @@ def too_many_requests(message: str, retry_after: int):
 
 # ── Validation ─────────────────────────────────────────────────────────────────
 
+MIN_PASSWORD_LEN = 8
+MAX_PASSWORD_LEN = 200
+
+_EMAIL_RE = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}"
+    r"@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}"
+)
+
+
 def is_valid_email(email: str) -> bool:
-    return bool(re.match(r"^[^@]+@[^@]+\.[^@]+$", email or ""))
+    """Exactly one plain address: no whitespace/CRLF, display name or list."""
+    return isinstance(email, str) and len(email) <= 254 and bool(_EMAIL_RE.fullmatch(email))
+
+
+def mask_email(email: str) -> str:
+    """Shorten an address for logs ('al***@example.org') - logs are not a PII store."""
+    local, _, domain = str(email or "").partition("@")
+    return f"{local[:2]}***@{domain}" if domain else f"{local[:4]}***"
+
+
+def password_problem(password: str) -> str | None:
+    """Return why a user-chosen password is unacceptable, or None when it is fine."""
+    if len(password) < MIN_PASSWORD_LEN:
+        return f"Password must be at least {MIN_PASSWORD_LEN} characters"
+    if len(password) > MAX_PASSWORD_LEN:
+        return f"Password must be at most {MAX_PASSWORD_LEN} characters"
+    if SHA256_HEX_RE.fullmatch(password):
+        return "Password must not be a 64-character hex string"
+    return None
+
+
+# ── Request body parsing ──────────────────────────────────────────────────────
+# Handlers used to feed raw JSON values straight into int() and SQLite, so a
+# list, object or huge number produced a 500. These helpers turn any malformed
+# value into a 400 and bound its size. Passing `current` (the stored value)
+# keeps an unchanged legacy value valid, so old rows stay editable.
+
+class ApiError(Exception):
+    """Raised by the helpers below; app.py renders it as a JSON error."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_COLOR_RE = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
+_LOGO_RE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+")
+_MISSING = object()
+
+
+def json_body() -> dict:
+    data = request.get_json(silent=True)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ApiError("Request body must be a JSON object")
+    return data
+
+
+def str_field(data: dict, key: str, max_len: int = 200, current=_MISSING, required: bool = False):
+    """Read a trimmed string. Absent/null -> `current` if given, otherwise ''."""
+    value = data.get(key)
+    if value is None:
+        value = "" if current is _MISSING else current
+    elif current is not _MISSING and value == current:
+        return current
+    elif not isinstance(value, str):
+        raise ApiError(f"{key} must be a string")
+    else:
+        value = value.strip()
+        if len(value) > max_len:
+            raise ApiError(f"{key} must be at most {max_len} characters")
+        if _CONTROL_CHARS_RE.search(value):
+            raise ApiError(f"{key} contains invalid characters")
+    if required and not value:
+        raise ApiError(f"{key} is required")
+    return value
+
+
+def int_field(data: dict, key: str, low: int, high: int, default: int, current=_MISSING) -> int:
+    """Read a bounded integer. Absent/null/'' -> `current` if given, else `default`."""
+    value = data.get(key)
+    if value is None or value == "":
+        return default if current is _MISSING else current
+    if current is not _MISSING and value == current:
+        return current
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ApiError(f"{key} must be a whole number") from None
+    if not low <= number <= high:
+        raise ApiError(f"{key} must be between {low} and {high}")
+    return number
+
+
+def bool_field(data: dict, key: str, default: bool) -> bool:
+    value = data.get(key)
+    if value is None:
+        return default
+    if value not in (True, False):  # also accepts 0 / 1
+        raise ApiError(f"{key} must be true or false")
+    return bool(value)
+
+
+def timestamp_field(data: dict, key: str, current=None) -> str | None:
+    """Read an ISO-8601 timestamp; the stored form always carries an offset."""
+    if key not in data:
+        return current
+    value = data[key]
+    if value is None or value == "" or value == current:
+        return value or None
+    if not isinstance(value, str) or parse_utc(value) is None:
+        raise ApiError(f"{key} must be an ISO-8601 timestamp")
+    if datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is None:
+        return value + "Z"
+    return value
+
+
+def color_field(data: dict, key: str, current=_MISSING) -> str:
+    value = str_field(data, key, 9, current=current, required=True)
+    if value != current and not _COLOR_RE.fullmatch(value):
+        raise ApiError(f"{key} must be a hex colour such as #3b82f6")
+    return value
+
+
+def logo_field(data: dict, key: str, current=None) -> str | None:
+    """Embedded raster images only: a remote URL would let a team logo track
+    viewers, and SVG can carry script."""
+    if key not in data:
+        return current
+    value = data[key]
+    if value is None or value == "" or value == current:
+        return value or None
+    if not isinstance(value, str) or len(value) > 500_000 or not _LOGO_RE.fullmatch(value):
+        raise ApiError(f"{key} must be a PNG, JPEG, GIF or WebP data URI")
+    return value
+
+
+def parse_utc(ts: str) -> datetime | None:
+    """Parse a stored timestamp. Values without an offset are UTC (SQLite's
+    datetime('now')); leaving them naive would crash aware/naive arithmetic."""
+    if not ts:
+        return None
+    try:
+        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def is_valid_uuid(value: str) -> bool:
@@ -204,7 +380,8 @@ def is_valid_uuid(value: str) -> bool:
 
 # ── Serialisers: snake_case DB rows → camelCase JSON ──────────────────────────
 
-def serialize_competition(row: dict, include_results_pdf: bool = False) -> dict:
+def serialize_competition(row: dict, include_results_pdf: bool = False,
+                          include_owner: bool = True) -> dict:
     # The results PDF is a large base64 blob (hundreds of KB). It is NOT included
     # by default so list/detail reads (which the live monitor polls) stay small;
     # fetch it explicitly via GET /competitions/<id>/results-pdf when needed.
@@ -231,6 +408,9 @@ def serialize_competition(row: dict, include_results_pdf: bool = False) -> dict:
         "actualEndTime":      row.get("actual_end_time"),
         "createdAt":          row["created_at"],
     }
+    # The organizer's account id is internal; public callers don't get it.
+    if not include_owner:
+        del result["organizerId"]
     if include_results_pdf:
         result["resultsPdf"] = row.get("results_pdf")
     return result

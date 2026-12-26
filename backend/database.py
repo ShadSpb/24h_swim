@@ -2,6 +2,7 @@
 database.py - SQLite connection management and helpers
 """
 
+import hashlib
 import sqlite3
 import os
 import stat
@@ -100,6 +101,9 @@ def get_db() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA synchronous = NORMAL")
+    #   - secure_delete: overwrite deleted content, so erased personal data
+    #     doesn't linger in free pages of the database file.
+    conn.execute("PRAGMA secure_delete = ON")
     return conn
 
 
@@ -114,7 +118,10 @@ def init_db() -> None:
         _migrate_competitions_bird_windows(conn)
         _migrate_competitions_slug(conn)
         _migrate_users_force_password_change(conn)
+        _migrate_users_temp_password(conn)
+        _migrate_sessions_hash_tokens(conn)
         _migrate_legacy_user_passwords(conn)
+        _migrate_drop_pdfs_of_anonymized(conn)
     _harden_sidecar_files(_db_path())
     logger.info("Database initialised at %s", _db_path())
 
@@ -220,6 +227,11 @@ def _migrate_swimmers_date_of_birth(conn: sqlite3.Connection) -> None:
         return
 
     logger.info("Applying migration: swimmers.is_under_12 -> date_of_birth")
+    # With foreign keys on, DROP TABLE swimmers would cascade into swim_sessions
+    # and lap_counts and destroy the results. (The pragma needs no open
+    # transaction, hence the commits.)
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
     conn.executescript(
         """
         CREATE TABLE swimmers_new (
@@ -258,6 +270,8 @@ def _migrate_swimmers_date_of_birth(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_swimmers_team ON swimmers(team_id);
         """
     )
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
 
 
 def _migrate_competitions_bird_windows(conn: sqlite3.Connection) -> None:
@@ -359,6 +373,47 @@ def _migrate_users_force_password_change(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE users ADD COLUMN force_password_change INTEGER NOT NULL DEFAULT 0"
         )
+
+
+def _migrate_users_temp_password(conn: sqlite3.Connection) -> None:
+    """Add the emailed-temporary-password columns (see auth.forgot_password)."""
+    cols = {c["name"] for c in conn.execute("PRAGMA table_info(users)").fetchall()}
+    for col, ddl in (("temp_password", "TEXT"), ("temp_password_expires_at", "INTEGER"),
+                     ("password_expires_at", "INTEGER")):
+        if col not in cols:
+            logger.info("Applying migration: users ADD COLUMN %s", col)
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+
+
+def _migrate_drop_pdfs_of_anonymized(conn: sqlite3.Connection) -> None:
+    """Earlier versions kept the results PDF, with all real names and birth
+    dates, when a competition was anonymized. Finish the job for those."""
+    dropped = conn.execute(
+        """UPDATE competitions SET results_pdf = NULL
+           WHERE results_pdf IS NOT NULL
+             AND EXISTS (SELECT 1 FROM swimmers s WHERE s.competition_id = competitions.id)
+             AND NOT EXISTS (SELECT 1 FROM swimmers s WHERE s.competition_id = competitions.id
+                             AND s.name NOT GLOB 'Swimmer [0-9]*')"""
+    ).rowcount
+    if dropped:
+        logger.info("Removed the stored results PDF of %d anonymized competitions", dropped)
+
+
+def hash_session_token(token: str) -> str:
+    """Tokens carry 256 random bits, so one fast hash is enough (no salt/KDF)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _migrate_sessions_hash_tokens(conn: sqlite3.Connection) -> None:
+    """Hash session tokens stored in cleartext by older versions, in place, so
+    nobody is logged out by the upgrade. Raw tokens are 43 chars, digests 64."""
+    rows = conn.execute("SELECT token FROM sessions WHERE length(token) != 64").fetchall()
+    if rows:
+        conn.executemany(
+            "UPDATE sessions SET token = ? WHERE token = ?",
+            [(hash_session_token(r["token"]), r["token"]) for r in rows],
+        )
+        logger.info("Hashed %d stored session tokens", len(rows))
 
 
 def row_to_dict(row: sqlite3.Row) -> dict:

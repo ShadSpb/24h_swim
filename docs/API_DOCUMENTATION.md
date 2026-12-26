@@ -2,19 +2,25 @@
 
 This document describes the API endpoints required for remote storage mode. When configured to use remote API, the application will call these endpoints instead of using browser localStorage.
 
+> This file describes payload shapes. It started as a specification and is not
+> complete. `backend/README.md` lists every endpoint, and the code decides.
+
 ## Configuration
 
-In the Admin panel, switch to "Remote API" storage mode and configure:
-- **Base URL**: The base URL of your API server (e.g., `https://api.yourserver.com`)
-- **API Key**: Authentication key sent in the `X-API-Key` header
+The frontend reads the API address from `frontend/src/config/config.json` at build time.
 
 ## Authentication
 
-All requests include the following headers:
+`POST /auth/login` and `POST /auth/register` return a `sessionToken`. Send it with every other request:
 ```
 Content-Type: application/json
-X-API-Key: <configured_api_key>
+Authorization: Bearer <sessionToken>
 ```
+
+Without a token only these work: `GET /health`, `GET /competitions`,
+`GET /competitions/:id` and its `stats`, `team-stats` and `swimmer-stats`.
+Anonymous answers do not contain `organizerId`. `X-API-Key` is only needed if
+the server sets `SWIMTRACK_API_KEY`.
 
 ---
 
@@ -103,7 +109,7 @@ Get all competitions or filter by organizer.
 **Query Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| organizerId | string | No | Filter by organizer ID |
+| organizerId | string | No | Only your own ID is accepted |
 
 **Response (200 OK):**
 ```json
@@ -493,7 +499,7 @@ Create a new referee (generates unique ID and password).
     "id": "string (UUID)",
     "uniqueId": "string (6 chars)",
     "competitionId": "string",
-    "password": "string (human-friendly, e.g., 'SwiftDolphin42')",
+    "password": "string (human-friendly, e.g., 'SwiftDolphin-BraveReef-4821')",
     "userId": "string",
     "email": "string",
     "createdAt": "string (ISO 8601)"
@@ -557,10 +563,10 @@ Record a new lap count.
   "laneNumber": "number",
   "teamId": "string (UUID)",
   "swimmerId": "string (UUID)",
-  "refereeId": "string (UUID)",
-  "lapNumber": "number"
+  "refereeId": "string (UUID)"
 }
 ```
+`lapNumber` is assigned by the server.
 
 **Response (201 Created):**
 ```json
@@ -667,7 +673,6 @@ Update a swim session (e.g., end session).
 ```json
 {
   "endTime": "string (ISO 8601, optional)",
-  "lapCount": "number (optional)",
   "isActive": "boolean (optional)"
 }
 ```
@@ -695,7 +700,7 @@ All endpoints may return the following error responses:
 ### 401 Unauthorized
 ```json
 {
-  "error": "Invalid or missing API key"
+  "error": "Authentication required"
 }
 ```
 

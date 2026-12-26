@@ -13,10 +13,12 @@ Endpoints:
   GET /health
 """
 
+import hmac
 import os
 import re
 import logging
 from flask import Flask, jsonify, request, g
+from werkzeug.exceptions import HTTPException
 from database import init_db
 import response_cache
 from auth import auth_bp
@@ -28,6 +30,7 @@ from swim_sessions import sessions_bp
 from lap_counts import lap_counts_bp
 from stats import stats_bp
 from feedback import feedback_bp
+from utils import ApiError
 import authz
 
 logging.basicConfig(
@@ -37,9 +40,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# Largest accepted request bodies. Only finishing a competition sends anything
+# big: the results PDF, embedded as a base64 data URI.
+MAX_BODY_BYTES = 1024 * 1024
+MAX_COMPETITION_BODY_BYTES = 12 * 1024 * 1024
+
+
 def create_app() -> Flask:
     # Disable Flask static file serving to avoid accidental file exposure.
     app = Flask(__name__, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
     init_db()
 
     for bp in (auth_bp, competitions_bp, teams_bp, swimmers_bp,
@@ -47,21 +57,24 @@ def create_app() -> Flask:
         app.register_blueprint(bp)
 
     # ── CORS ──────────────────────────────────────────────────────────────────
-    allowed_origins = os.environ.get(
+    # Sessions are bearer tokens, not cookies, so credentialed CORS is never
+    # needed. Unlisted origins simply get no Access-Control-Allow-Origin.
+    allowed_origins = [o.strip() for o in os.environ.get(
         "CORS_ORIGINS",
         "http://localhost:8080,https://24swim.de"
-    ).split(",")
+    ).split(",") if o.strip()]
 
     @app.after_request
     def add_cors(response):
         origin = request.headers.get("Origin", "")
-        if origin in allowed_origins or "*" in allowed_origins:
-            response.headers["Access-Control-Allow-Origin"] = origin
+        if "*" in allowed_origins:
+            response.headers["Access-Control-Allow-Origin"] = "*"
         else:
-            response.headers["Access-Control-Allow-Origin"] = allowed_origins[0]
+            response.vary.add("Origin")
+            if origin in allowed_origins:
+                response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"]     = "GET, POST, PUT, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"]     = "Content-Type, Authorization, X-API-Key"
-        response.headers["Access-Control-Allow-Credentials"] = "true"
         return response
 
     # ── Security headers ──────────────────────────────────────────────────────
@@ -80,12 +93,22 @@ def create_app() -> Flask:
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000"
         )
+        # Authenticated responses hold personal data: keep them out of browser
+        # and proxy caches.
+        if getattr(g, "user", None) is not None or request.path.startswith("/auth/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.before_request
     def handle_options():
         if request.method == "OPTIONS":
             return app.make_default_options_response()
+
+    @app.before_request
+    def allow_large_competition_updates():
+        if request.method == "PUT" and request.path.startswith("/competitions/"):
+            # Anonymous callers are rejected before the body is ever read.
+            request.max_content_length = MAX_COMPETITION_BODY_BYTES
 
     # ── Basic sensitive-path guard ────────────────────────────────────────────
     # Flask does not expose arbitrary files by default, but block common DB
@@ -107,7 +130,9 @@ def create_app() -> Flask:
             return None
         if request.path in ("/auth/login", "/auth/register", "/auth/forgot-password", "/faq/question"):
             return None
-        if API_KEY and request.headers.get("X-API-Key", "") != API_KEY:
+        if API_KEY and not hmac.compare_digest(
+            request.headers.get("X-API-Key", "").encode(), API_KEY.encode()
+        ):
             return jsonify({"error": "Invalid or missing API key"}), 401
 
     # ── Authentication / authorization ─────────────────────────────────────────
@@ -138,20 +163,24 @@ def create_app() -> Flask:
         r"^/competitions$",
         r"^/competitions/[^/]+$",
         r"^/competitions/[^/]+/(stats|team-stats|swimmer-stats)$",
-        r"^/teams$",
-        r"^/swimmers$",
-        r"^/lap-counts$",
     )]
 
     def _is_cacheable_request() -> bool:
-        if _CACHE_TTL <= 0 or request.method != "GET":
+        # HEAD is included: the server does the full computation for it too.
+        if _CACHE_TTL <= 0 or request.method not in ("GET", "HEAD"):
             return False
         if getattr(g, "user", None) is not None:  # anonymous spectators only
+            return False
+        # Refused for anonymous callers there; the other endpoints ignore it.
+        if request.path == "/competitions" and request.args.get("organizerId"):
             return False
         return any(rx.match(request.path) for rx in _CACHEABLE_GET_RE)
 
     def _cache_key() -> str:
-        return request.full_path  # path + '?' + query string
+        # None of the cacheable endpoints varies by query string for anonymous
+        # callers, so leave it out: otherwise "?x=1", "?x=2", ... would each
+        # force a recomputation and evict the real entries.
+        return request.path
 
     @app.before_request
     def _serve_from_cache():
@@ -182,6 +211,12 @@ def create_app() -> Flask:
         return response
 
     # ── Error handlers ─────────────────────────────────────────────────────────
+    @app.errorhandler(ApiError)
+    def e_api(e): return jsonify({"success": False, "error": e.message}), e.status
+
+    @app.errorhandler(HTTPException)
+    def e_http(e): return jsonify({"error": e.name}), e.code
+
     @app.errorhandler(404)
     def e404(e): return jsonify({"error": "Not found"}), 404
 
@@ -217,6 +252,10 @@ if __name__ == "__main__":
     host  = os.environ.get("SWIMTRACK_HOST", "127.0.0.1")
     port  = int(os.environ.get("SWIMTRACK_PORT", "5001"))
     debug = os.environ.get("FLASK_DEBUG", "0") == "1"
+    if debug and host not in ("127.0.0.1", "localhost", "::1"):
+        # The Werkzeug debugger executes arbitrary code for whoever reaches it.
+        logger.error("FLASK_DEBUG ignored: refusing to expose the debugger on %s", host)
+        debug = False
     if host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("SWIMTRACK_API_KEY"):
         logger.warning(
             "API is bound to a non-localhost interface without SWIMTRACK_API_KEY. "

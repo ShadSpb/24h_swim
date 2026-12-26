@@ -25,7 +25,8 @@ const App = () => (
         <TooltipProvider>
           <Toaster />
           <Sonner />
-          <BrowserRouter>
+          {/* Without this, logging out of a dashboard ends on /login instead of the home page. */}
+          <BrowserRouter useTransitions={false}>
             <Routes>
               <Route path="/" element={<Landing />} />
               <Route path="/faq" element={<FAQ />} />

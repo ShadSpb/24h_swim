@@ -12,13 +12,19 @@ on:
         required: false
         default: "main"
 
+# Nothing here uses the GitHub token; the deployment itself runs over SSH.
+permissions: {}
+
 jobs:
   deploy:
     name: Deploy via SSH
     runs-on: ubuntu-latest
+    # `event == 'push'` matters: a pull request from a fork whose branch happens
+    # to be called "main" also reports head_branch == 'main'.
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.conclusion == 'success' &&
        (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'master'))
     env:
@@ -32,15 +38,22 @@ jobs:
       MAILGUN_BASE_URL: ${{ secrets.MAILGUN_BASE_URL }}
       MAILGUN_FROM: ${{ secrets.MAILGUN_FROM }}
       APP_URL: ${{ secrets.APP_URL }}
+      CORS_ORIGINS: ${{ secrets.CORS_ORIGINS }}
+      TRUSTED_PROXY_COUNT: ${{ secrets.TRUSTED_PROXY_COUNT }}
     steps:
       - name: Deploy on server
-        uses: appleboy/ssh-action@v1.0.3
+        # Pinned to a commit: this third-party action receives the SSH key and all
+        # secrets, and a tag can be moved to different code at any time.
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
+          # SHA256 fingerprint of the server's host key. While this secret is
+          # unset the action accepts ANY server - see DEPLOY.md.
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           script_stop: true
-          envs: DEPLOY_PATH,DEPLOY_REF,MAILGUN_API_KEY,MAILGUN_DOMAIN,MAILGUN_BASE_URL,MAILGUN_FROM,APP_URL
+          envs: DEPLOY_PATH,DEPLOY_REF,MAILGUN_API_KEY,MAILGUN_DOMAIN,MAILGUN_BASE_URL,MAILGUN_FROM,APP_URL,CORS_ORIGINS,TRUSTED_PROXY_COUNT
           script: |
             set -euo pipefail
 
@@ -96,6 +109,8 @@ jobs:
             emit MAILGUN_BASE_URL "${MAILGUN_BASE_URL:-}"
             emit MAILGUN_FROM     "${MAILGUN_FROM:-}"
             emit APP_URL          "${APP_URL:-}"
+            emit CORS_ORIGINS     "${CORS_ORIGINS:-}"
+            emit TRUSTED_PROXY_COUNT "${TRUSTED_PROXY_COUNT:-}"
             mv -f "${tmp_env}" .env
             chmod 600 .env
             echo "Wrote .env with $(wc -l < .env) key(s) — values redacted in logs"

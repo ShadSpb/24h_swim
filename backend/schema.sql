@@ -13,6 +13,11 @@ CREATE TABLE IF NOT EXISTS users (
     role        TEXT NOT NULL CHECK(role IN ('organizer', 'referee')),
     disabled    INTEGER NOT NULL DEFAULT 0,
     force_password_change INTEGER NOT NULL DEFAULT 0,
+    -- Emailed by /auth/forgot-password. Valid alongside `password` until it
+    -- expires, so a reset requested by a stranger cannot lock the owner out.
+    temp_password            TEXT,            -- one-way hash, never cleartext
+    temp_password_expires_at INTEGER,         -- unix epoch seconds
+    password_expires_at      INTEGER,         -- set while an emailed password is in use
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -107,7 +112,9 @@ CREATE TABLE IF NOT EXISTS lap_counts (
     timestamp      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
--- Sessions: server-side bearer tokens issued on login (auth + revocation)
+-- Sessions: server-side bearer tokens issued on login (auth + revocation).
+-- Only the SHA-256 of the token is stored: a leaked DB or backup must not
+-- contain usable credentials.
 CREATE TABLE IF NOT EXISTS sessions (
     token       TEXT PRIMARY KEY,
     user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -116,7 +123,24 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at  INTEGER NOT NULL              -- unix epoch seconds
 );
 
+-- Rate-limit events. Kept in the DB (not in memory) so the limits are shared by
+-- all gunicorn workers and survive a restart. Rows are purged once expired.
+CREATE TABLE IF NOT EXISTS rate_limit_events (
+    key         TEXT NOT NULL,                -- "<rule>:<client or account>"
+    expires_at  REAL NOT NULL                 -- unix epoch seconds
+);
+
+-- Short monitor names that were recently in use. They stay reserved for a while
+-- so that printed QR codes / shared links can't be taken over by a stranger.
+CREATE TABLE IF NOT EXISTS released_slugs (
+    slug           TEXT PRIMARY KEY,
+    competition_id TEXT NOT NULL,             -- no FK: outlives a deleted event
+    released_at    INTEGER NOT NULL           -- unix epoch seconds
+);
+
 -- Indexes for common query patterns
+CREATE INDEX IF NOT EXISTS idx_rate_limit_key ON rate_limit_events(key, expires_at);
+CREATE INDEX IF NOT EXISTS idx_rate_limit_expiry ON rate_limit_events(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_competitions_organizer ON competitions(organizer_id);
 CREATE INDEX IF NOT EXISTS idx_teams_competition ON teams(competition_id);

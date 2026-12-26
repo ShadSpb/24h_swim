@@ -12,9 +12,15 @@ os.environ["SWIMTRACK_DB"] = _db.name
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from app import create_app
+from database import get_db
 
 app    = create_app()
 client = app.test_client()
+
+
+def act_as(response):
+    """Send the session token from a login/register response from now on."""
+    client.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {response.get_json()['sessionToken']}"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 PASS = "✅";  FAIL = "❌"
@@ -48,12 +54,13 @@ check("version present",            "version" in j(r))
 
 # ═════════════════════════════════════════════════════════════════════════════
 section("Auth: Register")
-r = client.post("/auth/register", json={"email":"org@test.de","password":"secret","name":"Alice","role":"organizer"})
+r = client.post("/auth/register", json={"email":"org@test.de","password":"secret-pass","name":"Alice","role":"organizer"})
 check("register → 201",             s(r) == 201, s(r))
 check("returns user",               "user" in j(r))
 check("role = organizer",           j(r)["user"]["role"] == "organizer")
 check("no password in response",    "password" not in j(r)["user"])
 ORG_ID = j(r)["user"]["id"]
+act_as(r)
 
 check("dup email → 400",            s(client.post("/auth/register", json={"email":"org@test.de","password":"x","name":"D","role":"organizer"})) == 400)
 check("bad email → 400",            s(client.post("/auth/register", json={"email":"notanemail","password":"x","name":"X","role":"organizer"})) == 400)
@@ -62,7 +69,7 @@ check("empty body → 400",           s(client.post("/auth/register", json={})) 
 
 # ═════════════════════════════════════════════════════════════════════════════
 section("Auth: Login")
-r = client.post("/auth/login", json={"email":"org@test.de","password":"secret"})
+r = client.post("/auth/login", json={"email":"org@test.de","password":"secret-pass"})
 check("valid login → 200",          s(r) == 200, s(r))
 check("success = True",             j(r).get("success") == True)
 check("role returned",              j(r).get("role") == "organizer")
@@ -71,23 +78,23 @@ check("unknown user → 401",         s(client.post("/auth/login", json={"email"
 check("empty body → 400",           s(client.post("/auth/login", json={})) == 400)
 
 # ═════════════════════════════════════════════════════════════════════════════
-section("Auth: Users & Password Reset")
+section("Auth: Users & Password Change")
 r = client.get("/auth/users")
 check("GET /auth/users → 200",      s(r) == 200)
 check("returns list",               isinstance(j(r), list))
 check("≥1 user",                    len(j(r)) >= 1)
 
-r = client.post("/auth/reset-password", json={"userId": ORG_ID})
-check("reset-password → 200",       s(r) == 200, s(r))
-check("newPassword present",        "newPassword" in j(r))
-NEW_PW = j(r)["newPassword"]
+NEW_PW = "changed-pass"
+r = client.post("/auth/change-password", json={"userId":ORG_ID,"currentPassword":"secret-pass","newPassword":NEW_PW})
+check("change-password → 200",      s(r) == 200, s(r))
 check("login with new password",    s(client.post("/auth/login", json={"email":"org@test.de","password":NEW_PW})) == 200)
-check("reset unknown → 404",        s(client.post("/auth/reset-password", json={"userId":"bad"})) == 404)
-check("reset no userId → 400",      s(client.post("/auth/reset-password", json={})) == 400)
+check("change other user → 403",    s(client.post("/auth/change-password", json={"userId":"bad","currentPassword":NEW_PW,"newPassword":"x"*8})) == 403)
+check("change no passwords → 400",  s(client.post("/auth/change-password", json={})) == 400)
 check("logout → 200",               s(client.post("/auth/logout", json={})) == 200)
 
 # Create admin for rest of tests
-client.post("/auth/register", json={"email":"admin@swim.de","password":"pass","name":"Admin","role":"organizer"})
+act_as(client.post("/auth/register", json={"email":"admin@swim.de","password":"admin-pass","name":"Admin","role":"organizer"},
+                   environ_overrides={"REMOTE_ADDR":"10.0.0.2"}))  # own address: the 5/h register limit is used up
 ADMIN_ID = next(u["id"] for u in j(client.get("/auth/users")) if u["email"]=="admin@swim.de")
 check("admin user created",         ADMIN_ID is not None)
 
@@ -96,12 +103,12 @@ section("Competitions: Create & Read")
 r = client.post("/competitions", json={
     "name":"Berlin 24h","date":"2026-07-01","startTime":"10:00",
     "location":"Olympia Pool","organizerId":ADMIN_ID,
-    "numberOfLanes":3,"doubleCountTimeout":5,"laneLength":25
+    "numberOfLanes":3,"doubleCountTimeout":2,"laneLength":25
 })
 check("POST /competitions → 201",       s(r) == 201, s(r))
 C = j(r)["data"]; CID = C["id"]
 check("status = upcoming",              C["status"] == "upcoming")
-check("doubleCountTimeout = 5",         C["doubleCountTimeout"] == 5)
+check("doubleCountTimeout = 2",         C["doubleCountTimeout"] == 2)
 check("earlyBirdHour default = 5",      C["earlyBirdHour"] == 5)
 check("lateBirdHour default = 0",       C["lateBirdHour"] == 0)
 check("birdWindowMinutes default = 60", C["birdWindowMinutes"] == 60)
@@ -134,9 +141,11 @@ check("GET list → 200",                 s(client.get("/competitions", query_st
 check("returns 1",                      len(j(client.get("/competitions", query_string={"organizerId":ADMIN_ID}))["data"]) == 1)
 check("unknown id → 404",              s(client.get("/competitions/nope")) == 404)
 check("empty POST → 400",              s(client.post("/competitions", json={})) == 400)
-check("bad organizer → 404",           s(client.post("/competitions", json={
+r = client.post("/competitions", json={
     "name":"X","date":"2026-01-01","startTime":"08:00","location":"Y",
-    "organizerId":"bad","numberOfLanes":1})) == 404)
+    "organizerId":"bad","numberOfLanes":1})
+check("client organizerId is ignored",  s(r) == 201 and j(r)["data"]["organizerId"] == ADMIN_ID)
+client.delete(f"/competitions/{j(r)['data']['id']}")
 
 section("Competitions: Update & Status Transitions")
 r = client.put(f"/competitions/{CID}", json={"name":"Berlin 24h – Updated"})
@@ -206,7 +215,7 @@ r = client.post("/swimmers", json={"name":"Karl","teamId":T3ID,"competitionId":C
 check("T3 swimmer → 201",               s(r) == 201)
 SW3ID = j(r)["data"]["id"]
 
-check("wrong competition → 400",        s(client.post("/swimmers", json={"name":"X","teamId":T1ID,"competitionId":"bad","dateOfBirth":_ADULT_DOB})) == 400)
+check("wrong competition → 403",        s(client.post("/swimmers", json={"name":"X","teamId":T1ID,"competitionId":"bad","dateOfBirth":_ADULT_DOB})) == 403)
 check("invalid dateOfBirth → 400",      s(client.post("/swimmers", json={"name":"X","teamId":T1ID,"competitionId":CID,"dateOfBirth":"not-a-date"})) == 400)
 # Accept DD.MM.YYYY too
 r = client.post("/swimmers", json={"name":"Eu","teamId":T2ID,"competitionId":CID,"dateOfBirth":"15.05.1990"})
@@ -219,7 +228,7 @@ r = client.put(f"/swimmers/{SW1ID}", json={"name":"Hans Updated"})
 check("rename swimmer → 200",           s(r) == 200 and j(r)["data"]["name"] == "Hans Updated")
 check("under-12 without parent → 400",  s(client.put(f"/swimmers/{SW1ID}", json={"dateOfBirth":_KID_DOB})) == 400)
 check("GET all swimmers → 4",           len(j(client.get("/swimmers", query_string={"competitionId":CID}))["data"]) == 4)
-check("filter by team → 2",             len(j(client.get("/swimmers", query_string={"teamId":T1ID}))["data"]) == 2)
+check("filter by team → 2",             len(j(client.get("/swimmers", query_string={"competitionId":CID,"teamId":T1ID}))["data"]) == 2)
 check("unknown swimmer PUT → 404",      s(client.put("/swimmers/nope", json={})) == 404)
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -230,7 +239,7 @@ REF = j(r)["data"]; REFID = REF["id"]; REFUID = REF["userId"]; REFPW = REF["pass
 check("userId starts ref_",             REFUID.startswith("ref_"))
 check("password returned (once)",       bool(REFPW) and len(REFPW) > 6)
 
-r = client.post("/auth/login", json={"email":f"{REFUID}@swimtrack.local","password":REFPW})
+r = client.post("/auth/login", json={"email":f"{REFUID}","password":REFPW})
 check("referee login → 200",            s(r) == 200)
 check("role = referee",                 j(r).get("role") == "referee")
 check("list referees → 1",              len(j(client.get("/referees", query_string={"competitionId":CID}))["data"]) == 1)
@@ -241,7 +250,7 @@ r = client.post(f"/referees/{REFID}/reset-password", json={})
 check("reset ref password → 200",       s(r) == 200)
 new_pw = j(r)["newPassword"]
 check("newPassword in response",        bool(new_pw))
-check("login with new password → 200",  s(client.post("/auth/login", json={"email":f"{REFUID}@swimtrack.local","password":new_pw})) == 200)
+check("login with new password → 200",  s(client.post("/auth/login", json={"email":f"{REFUID}","password":new_pw})) == 200)
 REFPW = new_pw
 check("unknown referee → 404",          s(client.post("/referees/nope/reset-password", json={})) == 404)
 
@@ -335,9 +344,9 @@ check("wrong lane → 422 (not 429)",     s(r) == 422, s(r))
 check("missing fields → 400",           s(client.post("/lap-counts", json={"competitionId":CID})) == 400)
 
 section("Lap Counting: Auto-increment lapNumber & T2 laps")
-# Wait out the 5s double-count timeout for T1
-print("  [waiting 6s for double-count timeout...]")
-time.sleep(6)
+# Wait out the 2s double-count timeout for T1
+print("  [waiting 2s for double-count timeout...]")
+time.sleep(2.1)
 
 r = client.post("/lap-counts", json={
     "competitionId":CID,"laneNumber":1,
@@ -356,8 +365,8 @@ for team, sw, lane in [(T2ID, SW2ID, 2), (T3ID, SW3ID, 3)]:
     check(f"first lap team lane {lane} → 201", s(r) == 201, s(r))
 
 # T2 second lap (wait timeout)
-print("  [waiting 6s for T2 double-count timeout...]")
-time.sleep(6)
+print("  [waiting 2s for T2 double-count timeout...]")
+time.sleep(2.1)
 r = client.post("/lap-counts", json={"competitionId":CID,"laneNumber":2,"teamId":T2ID,"swimmerId":SW2ID,"refereeId":REFID,"lapNumber":2})
 check("T2 lap 2 → 201",                 s(r) == 201, s(r))
 
@@ -410,8 +419,8 @@ section("Referee Delete: FK Safety")
 r = client.post("/referees", json={"competitionId":CID})
 REF2ID = j(r)["data"]["id"]; REF2UID = j(r)["data"]["userId"]; REF2PW = j(r)["data"]["password"]
 
-print("  [waiting 6s for double-count timeout on T3...]")
-time.sleep(6)
+print("  [waiting 2s for double-count timeout on T3...]")
+time.sleep(2.1)
 r = client.post("/lap-counts", json={
     "competitionId":CID,"laneNumber":3,
     "teamId":T3ID,"swimmerId":SW3ID,"refereeId":REF2ID,"lapNumber":2
@@ -421,9 +430,9 @@ check("lap recorded by REF2 → 201",     s(r) == 201, s(r))
 r = client.delete(f"/referees/{REF2ID}")
 check("delete referee with laps → 200", s(r) == 200, s(r))
 
-# REF2's lap is deleted too
+# REF2's lap is kept (referee_id becomes NULL)
 r = client.get("/lap-counts", query_string={"competitionId":CID})
-check("lap count now 5 (REF2 lap removed)", len(j(r)["data"]) == 5, len(j(r)["data"]))
+check("lap count now 6 (REF2 lap kept)", len(j(r)["data"]) == 6, len(j(r)["data"]))
 check("delete unknown referee → 404",   s(client.delete("/referees/nope")) == 404)
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -484,12 +493,13 @@ d = j(r).get("deleted", {})
 check("deleted.teams = 3",              d.get("teams") == 3, d)
 check("deleted.swimmers = 4",           d.get("swimmers") == 4, d)
 check("deleted.referees = 1",           d.get("referees") == 1, d)
-check("deleted.lapCounts = 5",          d.get("lapCounts") == 5, d.get("lapCounts"))
+check("deleted.lapCounts = 6",          d.get("lapCounts") == 6, d.get("lapCounts"))
 
 check("comp gone → 404",                s(client.get(f"/competitions/{CID}")) == 404)
-check("teams gone",                     len(j(client.get("/teams", query_string={"competitionId":CID}))["data"]) == 0)
-check("swimmers gone",                  len(j(client.get("/swimmers", query_string={"competitionId":CID}))["data"]) == 0)
-check("laps gone",                      len(j(client.get("/lap-counts", query_string={"competitionId":CID}))["data"]) == 0)
+with get_db() as db:
+    for table in ("teams", "swimmers", "referees", "swim_sessions", "lap_counts"):
+        n = db.execute(f"SELECT COUNT(*) FROM {table} WHERE competition_id = ?", (CID,)).fetchone()[0]
+        check(f"{table} gone",          n == 0, n)
 check("delete again → 404",             s(client.delete(f"/competitions/{CID}")) == 404)
 
 # ═════════════════════════════════════════════════════════════════════════════

@@ -13,9 +13,9 @@ API-key guard in app.py, just like the other public auth endpoints.
 import logging
 import os
 
-from flask import Blueprint, request
+from flask import Blueprint
 
-from utils import error, success, is_valid_email
+from utils import error, success, is_valid_email, json_body, str_field
 import email_service
 
 feedback_bp = Blueprint("feedback", __name__)
@@ -29,16 +29,21 @@ MAX_QUESTION_LEN = 5000
 
 @feedback_bp.route("/faq/question", methods=["POST"])
 def ask_question():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
 
-    question = (data.get("question") or "").strip()
-    sender = (data.get("email") or "").strip()
+    question = str_field(data, "question", MAX_QUESTION_LEN)
+    sender = str_field(data, "email", 254)
 
     if not question:
         return error("Question is required")
-    if len(question) > MAX_QUESTION_LEN:
-        return error("Question is too long")
-    # Email is optional, but if provided it must look valid.
+    # Email is optional, but if provided it must look valid. Domains with umlauts
+    # are converted to their ASCII form, which is what mail headers need.
+    local, at, domain = sender.rpartition("@")
+    if at and not domain.isascii():
+        try:
+            sender = f"{local}@{domain.encode('idna').decode('ascii')}"
+        except UnicodeError:
+            return error("Invalid email address")
     if sender and not is_valid_email(sender):
         return error("Invalid email address")
 
@@ -54,5 +59,5 @@ def ask_question():
         logger.error("Failed to deliver FAQ question: %s", err)
         return error("Could not send your question. Please try again later.", status=502)
 
-    logger.info("FAQ question delivered to %s (from %s)", FAQ_RECIPIENT, sender or "anonymous")
+    logger.info("FAQ question delivered")
     return success()

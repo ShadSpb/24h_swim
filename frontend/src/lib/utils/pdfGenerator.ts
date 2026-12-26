@@ -288,8 +288,16 @@ function formatTime(ms: number): string {
 
 // Escape a single CSV field per RFC 4180 (quote if it contains separator,
 // quote, or newline; double up embedded quotes).
+//
+// Text starting with = + - @ (or a tab/CR) would be run as a formula when the
+// file is opened in Excel/LibreOffice, and names are typed in or imported from
+// lists sent by others. A leading apostrophe makes it plain text. Numbers and
+// phone numbers such as "+49 123" can't do harm and are left alone.
 function escapeCsv(value: string | number): string {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  if (typeof value !== 'number' && /^[=+\-@\t\r]/.test(str) && !/^[+-]?[\d\s()/-]+$/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import Blueprint, jsonify
 from database import get_db
-from utils import is_under_12_from_dob
+from utils import is_under_12_from_dob, parse_utc as _parse_utc
+import authz
 
 stats_bp = Blueprint("stats", __name__)
 logger   = logging.getLogger(__name__)
@@ -29,15 +30,6 @@ try:
 except ZoneInfoNotFoundError:
     logger.warning("Configured COMPETITION_TIMEZONE not found, falling back to UTC")
     _COMP_TZ = timezone.utc
-
-
-def _parse_utc(ts: str):
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def _local_minute_of_day(ts: str):
@@ -78,7 +70,7 @@ def _team_stats(cid: str, db) -> list[dict]:
     early_h, late_h, window_m = _bird_config(dict(comp_row) if comp_row else {})
 
     teams    = {dict(r)["id"]: dict(r) for r in db.execute(
-        "SELECT * FROM teams WHERE competition_id=? ORDER BY assigned_lane, name", (cid,)
+        "SELECT id, name, color, assigned_lane FROM teams WHERE competition_id=? ORDER BY assigned_lane, name", (cid,)
     ).fetchall()}
 
     all_laps = [dict(r) for r in db.execute(
@@ -89,9 +81,11 @@ def _team_stats(cid: str, db) -> list[dict]:
     for lap in all_laps:
         team_laps[lap["team_id"]].append(lap)
 
-    # Active sessions per team
+    # Active sessions per team, for members only: the live view doesn't show them.
+    # (Lap totals are public and live, so this hides a detail, not the fact that
+    # somebody is swimming.)
     active_sessions = {}
-    for row in db.execute(
+    for row in () if not authz.is_member(cid) else db.execute(
         """SELECT ss.team_id, ss.swimmer_id, ss.lane_number, sw.name as swimmer_name
            FROM swim_sessions ss
            JOIN swimmers sw ON ss.swimmer_id = sw.id
@@ -151,6 +145,8 @@ def _swimmer_stats(cid: str, db) -> list[dict]:
     ).fetchone()
     early_h, late_h, window_m = _bird_config(dict(comp_row) if comp_row else {})
 
+    include_minor_flag = authz.is_member(cid)
+
     rows = db.execute(
         """SELECT s.*, t.name as team_name, t.color as team_color
            FROM swimmers s JOIN teams t ON s.team_id=t.id
@@ -200,11 +196,12 @@ def _swimmer_stats(cid: str, db) -> list[dict]:
 
         results.append({
             # This is a public (unauthenticated) endpoint — expose only what the
-            # live monitor needs. isUnder12 is a derived flag; the raw date of
-            # birth is personal data and must not be returned here.
+            # live monitor needs. The date of birth never leaves here, and which
+            # of the named swimmers are children is told to officials only.
             "swimmer":           {"id": sid, "name": s["name"], "teamId": s["team_id"],
                                   "teamName": s["team_name"], "teamColor": s["team_color"],
-                                  "isUnder12": is_under_12_from_dob(s.get("date_of_birth"))},
+                                  **({"isUnder12": is_under_12_from_dob(s.get("date_of_birth"))}
+                                     if include_minor_flag else {})},
             "totalLaps":         total,
             "lateBirdLaps":      late_bird,
             "earlyBirdLaps":     early_bird,
@@ -224,7 +221,7 @@ def _not_found_comp():
 @stats_bp.route("/competitions/<cid>/stats", methods=["GET"])
 def competition_stats(cid):
     with get_db() as db:
-        comp = db.execute("SELECT * FROM competitions WHERE id=?", (cid,)).fetchone()
+        comp = db.execute("SELECT id, name, status, number_of_lanes, actual_start_time, actual_end_time FROM competitions WHERE id=?", (cid,)).fetchone()
         if not comp:
             return _not_found_comp()
         comp         = dict(comp)

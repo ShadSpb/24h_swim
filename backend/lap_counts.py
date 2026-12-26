@@ -8,20 +8,14 @@ import logging
 from datetime import datetime, timezone
 from flask import Blueprint, request
 from database import get_db
-from utils import new_uuid, ok, created, error, too_many_requests, serialize_lap_count
+from utils import (
+    new_uuid, ok, created, error, too_many_requests, serialize_lap_count,
+    json_body, str_field, int_field, parse_utc,
+)
 import authz
 
 lap_counts_bp = Blueprint("lap_counts", __name__)
 logger        = logging.getLogger(__name__)
-
-
-def _parse_utc(ts: str):
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 @lap_counts_bp.route("/lap-counts", methods=["GET"])
@@ -43,11 +37,12 @@ def list_lap_counts():
                 row = db.execute("SELECT competition_id FROM teams WHERE id = ?", (team_id,)).fetchone()
                 competition_id = dict(row)["competition_id"] if row else None
 
-    # Public (live monitor) read, always scoped to one competition so the whole
-    # table can't be dumped. Lap events (timestamps + ids) are scoreboard data;
-    # recording laps (POST) still requires membership.
+    # Members only; the public scoreboard uses the aggregated /stats endpoints.
     if not competition_id:
         return error("competitionId, teamId or swimmerId is required")
+    guard = authz.require_member(competition_id)
+    if guard:
+        return guard
 
     query  = "SELECT * FROM lap_counts WHERE competition_id = ?"
     params = [competition_id]
@@ -72,18 +67,18 @@ def record_lap():
       4. Double-count timeout per team       → 429 with Retry-After
       5. Insert + sync session lap_count
     """
-    data = request.get_json(silent=True) or {}
+    data = json_body()
 
     required = ["competitionId", "laneNumber", "teamId", "swimmerId", "refereeId"]
     missing  = [f for f in required if not data.get(f)]
     if missing:
         return error(f"Missing required fields: {', '.join(missing)}")
 
-    competition_id = data["competitionId"]
-    lane_number    = int(data["laneNumber"])
-    team_id        = data["teamId"]
-    swimmer_id     = data["swimmerId"]
-    referee_id     = data["refereeId"]
+    competition_id = str_field(data, "competitionId", 64, required=True)
+    lane_number    = int_field(data, "laneNumber", 1, 1000, 1)
+    team_id        = str_field(data, "teamId", 64, required=True)
+    swimmer_id     = str_field(data, "swimmerId", 64, required=True)
+    referee_id     = str_field(data, "refereeId", 64, required=True)
 
     # Authorization: only a referee assigned to this competition (or its
     # organizer) may record laps. A referee's laps are always attributed to
@@ -96,70 +91,72 @@ def record_lap():
     if ref:
         referee_id = ref["id"]
 
-    # 1. Competition status
+    lap_id = new_uuid()
     with get_db() as db:
+        # Everything below runs in one write transaction. With separate
+        # connections, two simultaneous taps could both pass the double-count
+        # check before either had inserted its lap.
+        db.execute("BEGIN IMMEDIATE")
+
+        # 1. Competition status
         comp = db.execute(
             "SELECT status, double_count_timeout FROM competitions WHERE id=?",
             (competition_id,)
         ).fetchone()
+        if not comp:
+            return error("Competition not found", 404)
+        comp = dict(comp)
+        if comp["status"] != "active":
+            return error(f"Counting not allowed — competition is {comp['status']}", 422)
 
-    if not comp:
-        return error("Competition not found", 404)
-    comp = dict(comp)
-    if comp["status"] != "active":
-        return error(f"Counting not allowed — competition is {comp['status']}", 422)
+        # An organizer may count on behalf of a referee, but only one of theirs.
+        if not ref and not db.execute(
+            "SELECT id FROM referees WHERE id=? AND competition_id=?", (referee_id, competition_id)
+        ).fetchone():
+            return error("Referee does not belong to this competition")
 
-    timeout_s = int(comp["double_count_timeout"])
-
-    # 2. Active session must exist (check BEFORE double-count so we return 422, not 429)
-    with get_db() as db:
+        # 2. Active session must exist (check BEFORE double-count so we return 422, not 429)
         session = db.execute(
             """SELECT id FROM swim_sessions
                WHERE competition_id=? AND team_id=? AND swimmer_id=? AND lane_number=? AND is_active=1""",
             (competition_id, team_id, swimmer_id, lane_number)
         ).fetchone()
-    if not session:
-        return error("No active swim session found for this swimmer/team/lane", 422)
+        if not session:
+            return error("No active swim session found for this swimmer/team/lane", 422)
 
-    # 3. Double-count protection
-    if timeout_s > 0:
-        with get_db() as db:
+        # 3. Double-count protection
+        now = datetime.now(timezone.utc)
+        timeout_s = int(comp["double_count_timeout"])
+        if timeout_s > 0:
             last = db.execute(
                 "SELECT timestamp FROM lap_counts WHERE competition_id=? AND team_id=? ORDER BY timestamp DESC LIMIT 1",
                 (competition_id, team_id)
             ).fetchone()
-        if last:
-            last_ts = _parse_utc(dict(last)["timestamp"])
+            last_ts = parse_utc(dict(last)["timestamp"]) if last else None
             if last_ts:
-                elapsed = (datetime.now(timezone.utc) - last_ts).total_seconds()
+                elapsed = (now - last_ts).total_seconds()
                 if elapsed < timeout_s:
                     retry_after = int(timeout_s - elapsed) + 1
                     logger.warning("Double count blocked: team=%s elapsed=%.1fs timeout=%ds",
                                    team_id, elapsed, timeout_s)
                     return too_many_requests("Double count detected", retry_after)
 
-    # 4. Auto-calculate lap number if not provided
-    with get_db() as db:
-        total = db.execute(
+        # 4. The server numbers the laps; a client's lapNumber may be stale.
+        lap_number = 1 + db.execute(
             "SELECT COUNT(*) FROM lap_counts WHERE competition_id=? AND team_id=?",
             (competition_id, team_id)
         ).fetchone()[0]
-    lap_number = int(data["lapNumber"]) if data.get("lapNumber") else (total + 1)
 
-    # 5. Insert lap and sync session counter atomically
-    lap_id  = new_uuid()
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    with get_db() as db:
+        # 5. Insert lap and sync session counter atomically
         db.execute(
             "INSERT INTO lap_counts (id, competition_id, lane_number, team_id, swimmer_id, referee_id, lap_number, timestamp) VALUES (?,?,?,?,?,?,?,?)",
-            (lap_id, competition_id, lane_number, team_id, swimmer_id, referee_id, lap_number, now_iso)
+            (lap_id, competition_id, lane_number, team_id, swimmer_id, referee_id, lap_number,
+             now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         )
         db.execute(
             "UPDATE swim_sessions SET lap_count=lap_count+1 WHERE competition_id=? AND team_id=? AND is_active=1",
             (competition_id, team_id)
         )
-        db.commit()
         row = db.execute("SELECT * FROM lap_counts WHERE id=?", (lap_id,)).fetchone()
 
     logger.info("Lap %d: team=%s swimmer=%s lane=%d", lap_number, team_id, swimmer_id, lane_number)

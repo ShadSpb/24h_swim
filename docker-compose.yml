@@ -17,6 +17,13 @@ services:
       MAILGUN_BASE_URL: ${MAILGUN_BASE_URL:-https://api.eu.mailgun.net/v3}
       MAILGUN_FROM: ${MAILGUN_FROM:-}
       APP_URL: ${APP_URL:-https://24swim.de}
+      # Browser origins allowed to call the API (comma-separated).
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://24swim.de}
+      # Reverse proxies in front of this container (nginx). Rate limiting reads
+      # the client address from that many trailing X-Forwarded-For entries.
+      TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-1}
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - type: bind
         source: /data
@@ -42,6 +49,10 @@ services:
       dockerfile: Dockerfile
     container_name: 24swim.de_frontend
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       swimtrack_api:
         condition: service_healthy

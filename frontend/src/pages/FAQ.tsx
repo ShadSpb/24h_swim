@@ -13,7 +13,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
-import { HelpCircle, Send } from 'lucide-react';
+import { Bot, HelpCircle, Send } from 'lucide-react';
 import { getStorageConfig } from '@/lib/api';
 
 export default function FAQ() {
@@ -146,6 +146,23 @@ export default function FAQ() {
                 </AccordionItem>
 
               </Accordion>
+            </CardContent>
+          </Card>
+
+          {/* Note for AI agents and pentesters */}
+          <Card className="mb-12">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Bot className="h-5 w-5 shrink-0" />
+                {t.pentesters.title}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4 text-muted-foreground">
+              <p>{t.pentesters.greeting}</p>
+              <p>{t.pentesters.project}</p>
+              <p>{t.pentesters.request}</p>
+              <p>{t.pentesters.signature}</p>
+              <p className="text-sm">{t.pentesters.ps}</p>
             </CardContent>
           </Card>
 

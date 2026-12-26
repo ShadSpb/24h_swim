@@ -6,11 +6,12 @@ PUT  /swim-sessions/<id>
 """
 
 import logging
+from datetime import datetime, timezone
 from flask import Blueprint, request
 from database import get_db
 from utils import (
     new_uuid, ok, created, error, not_found, conflict,
-    serialize_session,
+    serialize_session, json_body, str_field, int_field, bool_field, timestamp_field,
 )
 import authz
 
@@ -54,17 +55,17 @@ def create_session():
     Start a new swim session.
     RULES: only one swimmer per team can be in the water at a time.
     """
-    data = request.get_json(silent=True) or {}
+    data = json_body()
 
     required = ["competitionId", "swimmerId", "teamId", "laneNumber"]
     missing  = [f for f in required if not data.get(f)]
     if missing:
         return error(f"Missing required fields: {', '.join(missing)}")
 
-    competition_id = data["competitionId"]
-    swimmer_id     = data["swimmerId"]
-    team_id        = data["teamId"]
-    lane_number    = int(data["laneNumber"])
+    competition_id = str_field(data, "competitionId", 64, required=True)
+    swimmer_id     = str_field(data, "swimmerId", 64, required=True)
+    team_id        = str_field(data, "teamId", 64, required=True)
+    lane_number    = int_field(data, "laneNumber", 1, 1000, 1)
 
     guard = authz.require_member(competition_id)
     if guard:
@@ -75,44 +76,43 @@ def create_session():
     # first swimmer per team is ready in the water the moment counting opens.
     # Lap counting itself stays blocked until "active" (see lap_counts.py).
     CHECK_IN_STATUSES = ("upcoming", "active")
+    sess_id = new_uuid()
     with get_db() as db:
+        # One write transaction around checks + insert, so two referees tapping
+        # at the same moment can't both pass the "one swimmer per team" check.
+        db.execute("BEGIN IMMEDIATE")
+
         comp = db.execute(
             "SELECT status FROM competitions WHERE id = ?", (competition_id,)
         ).fetchone()
-    if not comp:
-        return error("Competition not found", 404)
-    status = dict(comp)["status"]
-    if status not in CHECK_IN_STATUSES:
-        return error(f"Check-in is not allowed (status: {status})")
+        if not comp:
+            return error("Competition not found", 404)
+        status = dict(comp)["status"]
+        if status not in CHECK_IN_STATUSES:
+            return error(f"Check-in is not allowed (status: {status})")
 
-    # RULES: one swimmer per team in water at a time
-    with get_db() as db:
-        active = db.execute(
+        # Validate swimmer exists and belongs to this team AND competition —
+        # membership was only checked for the competition in the request.
+        if not db.execute(
+            "SELECT id FROM swimmers WHERE id = ? AND team_id = ? AND competition_id = ?",
+            (swimmer_id, team_id, competition_id),
+        ).fetchone():
+            return error("Swimmer not found or does not belong to this team", 404)
+
+        # RULES: one swimmer per team in water at a time
+        if db.execute(
             """SELECT id FROM swim_sessions
                WHERE competition_id = ? AND team_id = ? AND is_active = 1""",
             (competition_id, team_id),
-        ).fetchone()
-    if active:
-        return conflict("Team already has an active swimmer")
+        ).fetchone():
+            return conflict("Team already has an active swimmer")
 
-    # Validate swimmer exists and belongs to team
-    with get_db() as db:
-        swimmer = db.execute(
-            "SELECT id FROM swimmers WHERE id = ? AND team_id = ?",
-            (swimmer_id, team_id),
-        ).fetchone()
-    if not swimmer:
-        return error("Swimmer not found or does not belong to this team", 404)
-
-    sess_id = new_uuid()
-    with get_db() as db:
         db.execute(
             """INSERT INTO swim_sessions
                (id, competition_id, swimmer_id, team_id, lane_number, lap_count, is_active)
                VALUES (?,?,?,?,?,0,1)""",
             (sess_id, competition_id, swimmer_id, team_id, lane_number),
         )
-        db.commit()
         row = db.execute("SELECT * FROM swim_sessions WHERE id = ?", (sess_id,)).fetchone()
 
     logger.info("Session started: swimmer %s team %s lane %d", swimmer_id, team_id, lane_number)
@@ -121,7 +121,14 @@ def create_session():
 
 @sessions_bp.route("/swim-sessions/<sess_id>", methods=["PUT"])
 def update_session(sess_id):
-    """Update a swim session — primarily used to end it."""
+    """
+    End a swim session — the only change clients may make.
+
+    `lapCount` in the body is ignored: it is maintained by POST /lap-counts, and
+    clients send back a possibly stale copy. Re-opening is refused because it
+    would bypass the check-in rules; start a new session instead. Ending a
+    session that already ended is a no-op, so retries are safe.
+    """
     with get_db() as db:
         existing = db.execute(
             "SELECT * FROM swim_sessions WHERE id = ?", (sess_id,)
@@ -134,18 +141,20 @@ def update_session(sess_id):
     if guard:
         return guard
 
-    data = request.get_json(silent=True) or {}
+    data = json_body()
+    is_active = bool_field(data, "isActive", bool(ex["is_active"]))
+    end_time  = timestamp_field(data, "endTime")
 
-    end_time  = data.get("endTime",  ex.get("end_time"))
-    lap_count = data.get("lapCount", ex["lap_count"])
-    is_active = data.get("isActive", bool(ex["is_active"]))
+    if is_active and not ex["is_active"]:
+        return conflict("An ended swim session cannot be re-opened")
 
     with get_db() as db:
-        db.execute(
-            "UPDATE swim_sessions SET end_time=?, lap_count=?, is_active=? WHERE id=?",
-            (end_time, int(lap_count), int(is_active), sess_id),
-        )
-        db.commit()
+        if not is_active and ex["is_active"]:
+            db.execute(
+                "UPDATE swim_sessions SET end_time = ?, is_active = 0 WHERE id = ? AND is_active = 1",
+                (end_time or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), sess_id),
+            )
+            db.commit()
         row = db.execute("SELECT * FROM swim_sessions WHERE id = ?", (sess_id,)).fetchone()
 
     logger.info("Session updated: %s active=%s", sess_id, is_active)

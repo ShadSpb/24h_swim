@@ -12,7 +12,7 @@ import {
   ApiStats 
 } from './types';
 import { loadSiteConfig, toAdminConfig, SiteConfigFile } from '@/lib/config/siteConfig';
-import { hashPassword, verifyPassword } from '@/lib/utils/password';
+import { generateHumanPassword, hashPassword, verifyPassword } from '@/lib/utils/password';
 
 const KEYS = {
   competitions: 'swimtrack_competitions',
@@ -45,18 +45,6 @@ function getItem<T>(key: string): T | null {
 
 function saveItem<T>(key: string, item: T) {
   localStorage.setItem(key, JSON.stringify(item));
-}
-
-// Human-friendly password generator
-function generatePassword(): string {
-  const adjectives = ['Swift', 'Blue', 'Fast', 'Cool', 'Wild', 'Aqua', 'Wave', 'Deep'];
-  const nouns = ['Dolphin', 'Shark', 'Wave', 'Ocean', 'River', 'Pool', 'Stream', 'Tide'];
-  const numbers = Math.floor(Math.random() * 99) + 1;
-  
-  const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
-  const noun = nouns[Math.floor(Math.random() * nouns.length)];
-  
-  return `${adj}${noun}${numbers}`;
 }
 
 // Data API implementation
@@ -434,7 +422,7 @@ export class LocalStorageAuthApi implements AuthApi {
     }
 
     const user = users[index];
-    const newPassword = generatePassword();
+    const newPassword = generateHumanPassword();
     const newPasswordHash = await hashPassword(newPassword);
     users[index].passwordHash = newPasswordHash;
     saveItems(KEYS.users, users);

@@ -52,7 +52,7 @@ docker compose -f docker-compose.yml down
 Two workflows are included:
 
 - `CI` in `.github/workflows/ci.yml`
-  - Backend syntax + smoke test
+  - Backend syntax + smoke test, end-to-end tests, security tests
   - Frontend tests + build
   - Docker image build check for frontend and backend
 - `Deploy` in `.github/workflows/deploy.yml`
@@ -68,6 +68,47 @@ Configure these in repository Settings -> Secrets and variables -> Actions:
 - `DEPLOY_USER`: SSH user
 - `DEPLOY_SSH_KEY`: private key (PEM/OpenSSH) for `DEPLOY_USER`
 - `DEPLOY_PATH`: absolute path to the checked-out repository on the server
+- `DEPLOY_HOST_FINGERPRINT` (strongly recommended): SHA256 fingerprint of the
+  server's SSH host key. While it is unset the deploy job accepts any server
+  that answers at `DEPLOY_HOST` and would hand it the Mailgun key. Get it **on
+  the server** (not over an unverified connection):
+
+  ```bash
+  ssh-keygen -l -f /etc/ssh/ssh_host_ecdsa_key.pub | cut -d ' ' -f2
+  ```
+
+  The value looks like `SHA256:...`. If the next deploy stops with a
+  fingerprint mismatch, the connection picked another key type: use
+  `ssh_host_ed25519_key.pub` instead.
+
+### Before deploying a version that changes the database
+
+Migrations run automatically when the backend starts. Back up first. Copying
+only `swimtrack.db` is not enough, recent writes live in the `-wal` file:
+
+```bash
+sudo python3 -c "import sqlite3; sqlite3.connect('/data/swimtrack.db').execute(\"VACUUM INTO '/root/swimtrack-backup.db'\")"
+```
+
+### Backend settings
+
+Optional. Set them as GitHub Secrets like the Mailgun values below; the Deploy
+workflow writes them to `.env`. Without a value the default applies.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CORS_ORIGINS` | `https://24swim.de` | Browser origins allowed to call the API, comma-separated. |
+| `TRUSTED_PROXY_COUNT` | `1` | Number of reverse proxies in front of the backend. |
+
+Rate limits are per client address, so nginx must pass that address on. In the
+`location` that proxies to the backend:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Without this header all visitors share one limit and can lock each other out of
+the login page. With a CDN in front of nginx, set `TRUSTED_PROXY_COUNT` to `2`.
 
 ## Email Delivery (Mailgun)
 
@@ -108,6 +149,14 @@ in `docker-compose.yml` falls back automatically.
 1. Edit the secret in GitHub.
 2. Re-run the Deploy workflow (manually via `workflow_dispatch`, or push
    a commit). The new `.env` overwrites the old one on the server.
+3. Revoke the old key in Mailgun. Until then it keeps working.
+
+### How password reset works
+
+"Forgot password" mails a temporary password that is valid for one hour. The
+old password keeps working until the temporary one is used, so nobody can lock
+an account by requesting resets. After signing in with the temporary password
+the user has to choose a new one.
 
 ### If Mailgun is unconfigured
 
