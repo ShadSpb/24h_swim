@@ -40,6 +40,8 @@ def ask_question():
     # are converted to their ASCII form, which is what mail headers need.
     local, at, domain = sender.rpartition("@")
     if at and not domain.isascii():
+        if "ß" in domain:  # Python would turn it into "ss", which is another domain
+            return error("Invalid email address")
         try:
             sender = f"{local}@{domain.encode('idna').decode('ascii')}"
         except UnicodeError:

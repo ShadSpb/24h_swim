@@ -74,9 +74,15 @@ jobs:
             fi
 
             git fetch --prune origin
-            git checkout "${DEPLOY_REF}"
-            if ! git pull --ff-only origin "${DEPLOY_REF}"; then
-              echo "git pull failed. Common reason: uncommitted local changes on server."
+            # Move to exactly what is on GitHub, also when its history was rewritten.
+            # Git still refuses if that would overwrite uncommitted changes here.
+            if git show-ref --verify --quiet "refs/remotes/origin/${DEPLOY_REF}"; then
+              set -- -B "${DEPLOY_REF}" "origin/${DEPLOY_REF}"
+            else
+              set -- "${DEPLOY_REF}"  # a tag
+            fi
+            if ! git checkout "$@"; then
+              echo "git checkout failed. Common reason: uncommitted local changes on server."
               git status --short || true
               exit 1
             fi

@@ -716,7 +716,7 @@ def test_contact_form_accepts_umlaut_domains(app, monkeypatch):
     def ask(email):
         return Api(app)("POST", "/faq/question", {"email": email, "question": "?"}).status_code
     assert ask("info@tsv-köln.de") == 200 and sent == ["info@xn--tsv-kln-e1a.de"]
-    assert ask("info@kö..ln.de") == 400 and ask("x\r\nBcc: y@köln.de") == 400
+    assert ask("info@kö..ln.de") == 400 and ask("info@straße.de") == 400 and ask("x\r\nBcc: y@köln.de") == 400
 
 
 def test_logs_contain_no_personal_data(world, caplog):
